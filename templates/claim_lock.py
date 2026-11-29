@@ -26,6 +26,9 @@ Guarantees (each has a regression test in ../tests/):
   `./work/a` and `<ORG_ROOT>/work/a` are the same key and `work_a` is not (F17).
 - HALT blocks claim/renew, but release/close still run (logged) so agents can
   clean up during an emergency stop.
+- A claim hard-killed between creating its lock and writing its ledger row
+  leaves a lock with no open row. `list` reports it, and the next `claim`
+  removes it under the gate once it is older than the gate-stale window (T8).
 
 Supported filesystems: local disks and NFSv3+ (O_EXCL and rename are atomic
 there). Not supported: SMB/cloud-sync folders. Timestamps carry a UTC offset;
@@ -390,12 +393,45 @@ def _reclaim(lp: Path, latest: dict, ledger: Path, stale_hours: float, ref: date
     return True, dict(existing, _reason="orphan lock recovered" if orphan else "stale lock reclaimed")
 
 
+def _sweep_orphans(ledger: Path, latest: dict, keep: Path) -> list[str]:
+    """Remove locks that have no open ledger row (T8 residual: a claim hard-killed after creating its
+    lock but before appending its row). Caller holds the gate, and every lock is created under the
+    gate, so a lock without an open row can only belong to a dead claim. Locks younger than
+    GATE_STALE_SECONDS are kept in case a slow holder's gate was recovered as stale."""
+    swept: list[str] = []
+    ld = lock_dir_for(ledger)
+    if not ld.exists():
+        return swept
+    for lp in sorted(ld.glob("*.lock")):
+        if lp == keep:
+            continue  # the caller's own key is handled by _reclaim
+        payload = read_json_file(lp)
+        eid = str((payload or {}).get("id", ""))
+        if eid and latest.get(eid, {}).get("state") == "open":
+            continue
+        try:
+            if time.time() - lp.stat().st_mtime <= GATE_STALE_SECONDS:
+                continue
+        except FileNotFoundError:
+            continue
+        stale_name = lp.with_name(lp.name + f".stale.{os.getpid()}.{time.time_ns()}")
+        try:
+            os.rename(lp, stale_name)
+            os.unlink(stale_name)
+        except FileNotFoundError:
+            continue
+        warn(f"removed orphan lock {lp.name} (id {eid or 'unknown'}, no open ledger row)")
+        swept.append(lp.name)
+    return swept
+
+
 def cmd_claim(args, ledger, org_root, ref) -> int:
     nf = normalize_folder(args.folder, org_root)
     lp = lock_path(ledger, nf, args.topic)
     lp.parent.mkdir(parents=True, exist_ok=True)
     with LedgerGate(ledger):
         latest = load_latest_claims(ledger)
+        swept = _sweep_orphans(ledger, latest, lp)
         conflicts = find_conflicts(latest, args.topic, nf, stale_hours=args.stale_hours,
                                    ref_time=ref, ledger=ledger, org_root=org_root)
         if conflicts:
@@ -444,7 +480,7 @@ def cmd_claim(args, ledger, org_root, ref) -> int:
                         os.unlink(lp)
                 except FileNotFoundError:
                     pass
-    emit({"status": "CLAIMED", "claim": row, "stale_cleared": bool(reclaimed)})
+    emit({"status": "CLAIMED", "claim": row, "stale_cleared": bool(reclaimed), "orphans_swept": swept})
     return EXIT_OK
 
 

@@ -217,6 +217,40 @@ class ClaimLockTests(unittest.TestCase):
         self.assertLess(time.time() - t0, 5)
         self.assertFalse(gate.exists())
 
+    # T8 residual (2026-11-28): a claim hard-killed (SIGKILL, so no `finally`) after its lock was
+    # created but before its ledger row was written leaves a lock with no open row. Before the fix
+    # it stayed on disk forever unless someone claimed that exact folder again. Now any later claim
+    # sweeps such locks (under the gate, only when older than the gate-stale window).
+    def test_T8_orphan_lock_from_hard_kill_is_swept(self):
+        (self.desk / "locks").mkdir()
+        orphan = cl.lock_path(self.ledger, "w/q", "")
+        orphan.write_text(json.dumps({"id": "CLM-042", "owner": "q"}))
+        old = time.time() - (cl.GATE_STALE_SECONDS + 5)
+        os.utime(orphan, (old, old))
+        fresh = cl.lock_path(self.ledger, "w/fresh", "")  # could belong to an in-flight claim: keep it
+        fresh.write_text(json.dumps({"id": "CLM-043", "owner": "f"}))
+        rc, data, err = self.claim("zz", "z", "w/zz")
+        self.assertEqual(rc, 0, data)
+        self.assertFalse(orphan.exists(), "orphan lock with no open ledger row must be swept")
+        self.assertTrue(fresh.exists(), "a lock younger than the gate-stale window is never swept")
+        self.assertIn("orphan lock", err)
+        rc, data, _ = self.run_cl("list")
+        self.assertEqual([o["id"] for o in data["orphan_locks"]], ["CLM-043"])
+        self.assertTrue(cl.lock_path(self.ledger, "w/zz", "").exists(), "the new claim keeps its own lock")
+        self.assertEqual(list((self.desk / "locks").glob("*.stale.*")), [])
+
+    # T8 as first reported: the brief's harness touched the pre-hardening gate name
+    # (claims.jsonl.lock). The lock it then saw was the new open claim's own lock, not an orphan.
+    def test_T8_harness_case_leaves_no_orphan(self):
+        Path(str(self.ledger) + ".lock").touch()
+        rc, data, _ = self.claim("a", "a", "w/g")
+        self.assertEqual(rc, 0, data)
+        rc, data, _ = self.run_cl("list")
+        self.assertEqual(data["orphan_locks"], [])
+        self.assertEqual(data["claims"][0]["lock_file"], str(cl.lock_path(self.ledger, "w/g", "")))
+        self.assertEqual(self.run_cl("release", "--id", "CLM-001", "--owner", "a")[0], 0)
+        self.assertEqual(list((self.desk / "locks").glob("*.lock")), [])
+
     # F17: path normalization
     def test_F17_key_normalization(self):
         self.claim("a", "a", "work/a")
