@@ -3,5 +3,5 @@
 3 NOT MINE: <lane>: <owner bot>. ...
 4 READ FIRST: <ORG_ROOT>/os/CORE.txt sha256 (first 16 hex):<16 hex>. Read <WORKSPACE>/<bot>/PLAYBOOK.md sha256 (first 16 hex):<16 hex> when the task needs it. Missing or hash differs = draft only; tell the chief of staff.
 5 APPROVAL: tier A0/A1/A2 per <ORG_ROOT>/os/APPROVAL-MATRIX.md sha256 (first 16 hex):<16 hex>; log every yes in <ORG_ROOT>/ACTIONS.md.
-6 VOICE: group rooms use skill one-voice-in-group-rooms; asks only via skill ask-ledger.
+6 VOICE: in group rooms only the named speaker posts; others send input privately. Asks only via skill ask-ledger.
 7 STOP: <ORG_ROOT>/desk/HALT = stop. Shared paths: claim.sh first. Never secrets, never widen money/security limits.
