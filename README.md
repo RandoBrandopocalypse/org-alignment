@@ -7,6 +7,8 @@
 **Requires:** Python 3.10+ (standard library only) for `claim_lock.py`; bash for the optional `claim.sh` wrapper (on Windows, call `python templates/claim_lock.py` directly). The skills assume a multi-agent platform; see the adapter table below.
 **Words you might not know:** [GLOSSARY.md](GLOSSARY.md). **Canonical rules:** [SPEC.md](SPEC.md) (approval tiers A0/A1/A2, source tiers S0–S5, the one claims protocol).
 
+Part of **keymaker**, a small portfolio of checkable agent-safety tools (see the RandoBrandopocalypse profile README).
+
 ## 2-minute quickstart
 
 ```bash
@@ -24,7 +26,7 @@ python3 -m unittest discover -s tests -v
 
 | File | What it does |
 |---|---|
-| `SPEC.md` | The one approval rule (A0/A1/A2), source tiers (S0–S5) and claims spec. Identical copy in `no-bullshit-goggles`; CI checks they match. |
+| `SPEC.md` | The one approval rule (A0/A1/A2), source tiers (S0–S5) and claims spec. Identical copy in `source-check`; CI checks they match. |
 | `templates/claim_lock.py` + `claim.sh` | Claim lock: IDs allocated under a ledger gate, O_EXCL lock files, heartbeat `renew`, atomic stale reclaim, owner-checked release, orphan-lock reporting, torn-line tolerance. |
 | `templates/APPROVAL-MATRIX.template.md` | Three approval tiers (A0/A1/A2) plus an optional standing exception that is off by default. |
 | `templates/CHARTER.template.txt` | A 7-field, ≤150-word charter for each agent. |

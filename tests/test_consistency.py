@@ -1,5 +1,5 @@
 """F14: one canonical approval rule (A0/A1/A2), one source-tier scale (S0-S5) and one
-claims spec, identical across org-alignment and no-bullshit-goggles; no old T-tier names."""
+claims spec, identical across org-alignment and source-check; no old T-tier names."""
 import hashlib
 import os
 import re
@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SIBLING_NAMES = {"org-alignment": "no-bullshit-goggles", "no-bullshit-goggles": "org-alignment"}
+SIBLING_NAMES = {"org-alignment": "source-check", "source-check": "org-alignment"}
 
 
 def sibling_root():

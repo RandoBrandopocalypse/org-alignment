@@ -1,6 +1,6 @@
 # SPEC: approval tiers, source tiers and claims (canonical, shared)
 
-This file is identical in `org-alignment` and `no-bullshit-goggles`. CI checks
+This file is identical in `org-alignment` and `source-check`. CI checks
 that both copies match (`tests/test_consistency.py`). Every skill that talks
 about approvals, sources or claims links here instead of restating rules.
 
