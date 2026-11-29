@@ -103,6 +103,22 @@ def org_root_for(ledger: Path, explicit: str = "") -> Path:
     return ledger.resolve().parent.parent
 
 
+def _canonical(p: Path) -> str:
+    """Absolute, symlink-resolved, case-folded (Windows only) form of a path.
+
+    org_root is resolved, so the folder must be too: on macOS the temp dir
+    /var/... is really /private/var/..., and on Windows a short 8.3 name such
+    as RUNNER~1 expands to the long name. Without this, the same folder given
+    as an absolute path got a different key than its relative form.
+    """
+    s = os.path.normpath(str(p))
+    try:
+        s = str(Path(s).resolve())
+    except OSError:
+        s = os.path.abspath(s)
+    return os.path.normcase(s)
+
+
 def normalize_folder(folder: str, org_root: Path) -> str:
     folder = (folder or "").strip()
     if not folder:
@@ -110,12 +126,32 @@ def normalize_folder(folder: str, org_root: Path) -> str:
     p = Path(folder)
     if not p.is_absolute():
         p = org_root / p
-    p = Path(os.path.normpath(str(p)))
-    try:
-        rel = p.relative_to(org_root)
-        return PurePosixPath(*rel.parts).as_posix() or "."
-    except ValueError:
-        return PurePosixPath(*p.parts).as_posix()
+    full, root = _canonical(p), _canonical(org_root)
+    if full == root:
+        return "."
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if full.startswith(prefix):
+        return PurePosixPath(*Path(full[len(prefix):]).parts).as_posix() or "."
+    return PurePosixPath(*Path(full).parts).as_posix()
+
+
+# Windows reports a file that another process has open, or is deleting, as
+# PermissionError (not FileExistsError / FileNotFoundError). Treat it as busy.
+_BUSY = (FileExistsError, PermissionError) if os.name == "nt" else (FileExistsError,)
+
+
+def _unlink_retry(path: Path, tries: int = 200) -> None:
+    for _ in range(tries):
+        try:
+            os.unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(0.01)
+    os.unlink(path)
 
 
 def lock_key(norm_folder: str, topic: str) -> str:
@@ -197,7 +233,7 @@ def _pid_alive(pid: int) -> bool:
 def _gate_is_stale(gate: Path) -> bool:
     try:
         age = time.time() - gate.stat().st_mtime
-    except FileNotFoundError:
+    except OSError:  # gone, or (Windows) being deleted right now
         return False
     info = read_json_file(gate) or {}
     if age > GATE_STALE_SECONDS:
@@ -226,14 +262,14 @@ class LedgerGate:
                 os.write(self.fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
                                               "at": iso(now_local())}).encode("utf-8"))
                 return self
-            except FileExistsError:
+            except _BUSY:
                 if _gate_is_stale(self.gate):
                     stale_name = self.gate.with_name(self.gate.name + f".stale.{os.getpid()}.{time.time_ns()}")
                     try:
                         os.rename(self.gate, stale_name)  # atomic: one recoverer wins
                         warn(f"recovered stale ledger gate {self.gate.name}")
-                        os.unlink(stale_name)
-                    except FileNotFoundError:
+                        _unlink_retry(stale_name)
+                    except (FileNotFoundError, PermissionError):
                         pass
                     continue
                 if time.time() > deadline:
@@ -243,10 +279,7 @@ class LedgerGate:
     def __exit__(self, *exc) -> None:
         if self.fd is not None:
             os.close(self.fd)
-        try:
-            os.unlink(self.gate)
-        except FileNotFoundError:
-            pass
+        _unlink_retry(self.gate)
 
 
 def load_latest_claims(ledger: Path) -> dict[str, dict]:

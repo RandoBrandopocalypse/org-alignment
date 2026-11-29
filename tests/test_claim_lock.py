@@ -78,8 +78,8 @@ class ClaimLockTests(unittest.TestCase):
                  for a in argsets]
         out = []
         for p in procs:
-            so, _ = p.communicate(timeout=120)
-            out.append((p.returncode, so))
+            so, se = p.communicate(timeout=120)
+            out.append((p.returncode, so if p.returncode == 0 else so + se))  # keep stderr for failures
         return out
 
     def test_self_test(self):
@@ -260,6 +260,25 @@ class ClaimLockTests(unittest.TestCase):
         long_a, long_b = "x" * 130 + "a", "x" * 130 + "b"
         self.assertEqual(self.claim(long_a, "e")[0], 0)
         self.assertEqual(self.claim(long_b, "f")[0], 0, "long topics must not truncate-collide")
+
+    # F17b: a ledger reached through a symlink (macOS /var -> /private/var) must give the
+    # same key for the folder's absolute path as for its relative form.
+    def test_F17b_symlinked_root_same_key(self):
+        link = Path(tempfile.mkdtemp()) / "link"
+        try:
+            os.symlink(self.root, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        ledger = link / "desk" / "claims.jsonl"
+        base = [sys.executable, str(SCRIPT), "--ledger", str(ledger), "--halt-file", str(self.halt), "claim",
+                "--done-when", "x"]
+        first = subprocess.run(base + ["--topic", "a", "--owner", "a", "--folder", "work/a"], capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        again = subprocess.run(base + ["--topic", "b", "--owner", "b", "--folder", str(link / "work" / "a")],
+                               capture_output=True, text=True)
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        os.unlink(link)
+        os.rmdir(link.parent)
 
     # F31: HALT blocks claim, but release still works (logged)
     def test_F31_release_under_halt(self):
