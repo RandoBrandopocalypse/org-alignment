@@ -1,6 +1,11 @@
 # Changelog
 
-## v1.1.0 (unreleased, staged locally)
+## v1.1.1 (2026-11-29)
+- Fixed: the claim lock now treats a folder the same way however you name it on macOS and Windows. On macOS the temp folder `/var/...` is really `/private/var/...`, and on Windows a short name like `RUNNER~1` is the same folder as its long name; an absolute path could get a different lock than the relative path, so two claims on one folder could both succeed. Folder paths are now resolved the same way as the org root (and compared case-insensitively on Windows).
+- Fixed: on Windows, parallel claims could fail when the ledger gate file was briefly held open or being deleted by another claim (Windows reports this as "permission denied"). The gate now waits and retries instead of crashing.
+- Tests: new symlinked-root regression test; failing parallel runs now show the error output. CI is green on Linux, macOS and Windows with Python 3.10 and 3.13.
+
+## v1.1.0 (2026-11-29)
 - Sibling repo renamed: `no-bullshit-goggles` is now `source-check` (SPEC.md copy, CI sibling checkout and consistency test updated). Part of the keymaker portfolio.
 - claim_lock.py: claim IDs allocated inside a ledger gate (no duplicate IDs under concurrency); atomic `os.rename()` stale reclaim with heartbeats (`renew`); lock rolled back in `finally` on conflict or error; `release`/`close` require `--owner` (`--force` logged); double release never touches the next holder; `list` reports orphan locks; corrupt ledger lines skipped with a warning; single-write + fsync appends; crashed gate recovered by PID/age; folder keys normalized relative to ORG_ROOT and hashed; release allowed under HALT (logged). A claim hard-killed between creating its lock and writing its ledger row no longer leaves a permanent orphan: the next `claim` removes locks with no open row once they are older than the gate-stale window (T8 residual; `claim` output adds `orphans_swept`).
 - New SPEC.md (shared with source-check): approval tiers renamed A0/A1/A2, source tiers S0–S5, one claims protocol.

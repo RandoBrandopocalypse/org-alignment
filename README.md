@@ -1,4 +1,4 @@
-# org-alignment (`v1.1.0`)
+# org-alignment (`v1.1.1`)
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange) ![active development](https://img.shields.io/badge/active-development-blue) [![tests](https://github.com/RandoBrandopocalypse/org-alignment/actions/workflows/tests.yml/badge.svg)](.github/workflows/tests.yml)
 
