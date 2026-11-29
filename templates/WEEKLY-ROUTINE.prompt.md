@@ -1,6 +1,6 @@
 # Weekly org-alignment routine (prompt template)
 
-Suggested schedule: once a week, at a quiet time before the work week starts (for example Sunday evening in the owner's time zone). Creating the routine is an internal change, so get the owner's yes first.
+Suggested schedule: once a week, at a quiet time before the work week starts (for example Sunday evening in the owner's time zone). Creating the routine is an A1 internal change (see SPEC.md), so get the owner's yes first.
 
 Paste this as the routine's prompt. Replace the `<...>` placeholders.
 
@@ -10,12 +10,12 @@ Weekly org-alignment run for <ORG_NAME>.
 Load the org-alignment skill and run steps 0 through 7 in order. Stop at the first step that fails and report it.
 
 0. If `<ORG_ROOT>/desk/HALT` exists, reply "HALTED" and stop.
-1. Snapshot: copy the live bot profiles, playbooks, core rules, routine lists, and board files into `<ORG_ROOT>/backups/<YYYY-MM-DD>-weekly/` with a MANIFEST.md listing each file's sha256 and the time. Never copy secrets, tokens, databases, or anything from an isolated work wing.
+1. Snapshot: copy the live bot profiles, playbooks, core rules, routine lists, and board files into `<ORG_ROOT>/backups/<YYYY-MM-DD>-weekly/` with a MANIFEST.md listing each file's sha256 and the time. Never copy secrets, tokens, databases, or anything from a folder marked isolated/out of scope.
 2. Word budgets: list every bot whose Instructions are over 150 words or whose pinned core or playbook hash no longer matches.
 3. Import gate: anything imported from outside since the last run must cite its primary source. Mark anything without one `UNVERIFIED-IMPORT` and do not adopt it.
 4. Archive drafts untouched for 14 or more days into `<folder>/archive/<date>/`. Move, never delete. Skip anything with an open claim.
 5. Rebuild `<ORG_ROOT>/ACTIVE-ROSTER.json` and list what changed since last week: new bots, renamed bots, and bots still flagged for deletion.
-6. Flag claims open longer than 24 hours. Record the approvals log's line count and sha256.
+6. Flag stale claims (`claim.sh list`; no heartbeat for 24 hours). Record the approvals log's line count and sha256.
 7. Write one changelog entry of 12 lines or fewer in `<ORG_ROOT>/os/CHANGELOG.md`.
 
 Rules for this run:

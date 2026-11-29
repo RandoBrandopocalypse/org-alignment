@@ -1,35 +1,88 @@
 #!/usr/bin/env python3
-"""Zero-dependency atomic claim lock for shared files (standard library only).
+"""Zero-dependency claim lock for shared folders (Python 3.10+ standard library only).
 
-claim.sh calls this as:
+Usage (claim.sh wraps this; on Windows call it with `python claim_lock.py ...`):
   python3 claim_lock.py --ledger LEDGER --halt-file HALT [globals] COMMAND ...
 
-A claim creates a lock file with os.open(..., O_CREAT|O_EXCL) so a second
-claim on the same folder (or topic, if no folder is given) fails. Every
-claim and release is also appended to the JSONL ledger. If the HALT file
-exists, write commands refuse to run.
+Commands: list, check, claim, renew, release, close.
+
+Guarantees (each has a regression test in ../tests/):
+- Every write command runs inside one ledger *gate* (an O_EXCL file next to the
+  ledger). Claim IDs are allocated inside the gate, so parallel claims never
+  share an ID (F09).
+- A claim's lock file is created with O_CREAT|O_EXCL and stores the claim ID.
+  If anything fails after the lock is created, the lock is rolled back in a
+  `finally` block, so a CONFLICT or crash-path never leaks a lock (F11a/b).
+- Staleness is computed from the lock's last heartbeat (`renew`), not only its
+  start time. A stale lock is reclaimed with an atomic os.rename() to a
+  `.stale.<pid>` name, so exactly one process wins (F10).
+- `release`/`close` require --owner matching the claim owner (or --force,
+  which is logged). A lock is only unlinked when its stored claim ID matches,
+  so a stale double-release never deletes the next holder's lock (F11c/d).
+- A torn or corrupt ledger line is skipped with a warning, never a crash.
+  Appends are one write() + fsync. A crashed gate file is detected by its PID
+  or age and recovered (F16).
+- Folder keys are resolved relative to ORG_ROOT and hashed, so `work/a`,
+  `./work/a` and `<ORG_ROOT>/work/a` are the same key and `work_a` is not (F17).
+- HALT blocks claim/renew, but release/close still run (logged) so agents can
+  clean up during an emergency stop.
+
+Supported filesystems: local disks and NFSv3+ (O_EXCL and rename are atomic
+there). Not supported: SMB/cloud-sync folders. Timestamps carry a UTC offset;
+staleness across hosts assumes clocks within a few minutes of each other.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 
 STOPWORDS = {
     "a", "an", "and", "build", "check", "draft", "for", "in", "of",
     "on", "or", "pass", "research", "run", "task", "the", "to", "with",
 }
+GATE_WAIT_SECONDS = 10.0
+GATE_STALE_SECONDS = 30.0
+GATE_EMPTY_GRACE_SECONDS = 2.0
+
+EXIT_OK, EXIT_ERR, EXIT_CONFLICT, EXIT_HALTED, EXIT_NOT_OWNER, EXIT_GATE = 0, 1, 2, 3, 4, 5
+
+_WARNINGS: list[str] = []
 
 
-def now_local_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+def warn(msg: str) -> None:
+    _WARNINGS.append(msg)
+    print(json.dumps({"warning": msg}), file=sys.stderr)
+
+
+def now_local() -> datetime:
+    return datetime.now().astimezone()
+
+
+def iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
+def parse_ts(raw: str, ref: datetime) -> datetime | None:
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ref.tzinfo)
+    return dt
 
 
 def tokenize(text: str) -> set[str]:
@@ -37,133 +90,221 @@ def tokenize(text: str) -> set[str]:
     return {w for w in words if len(w) > 2 and w not in STOPWORDS}
 
 
+# ---------------------------------------------------------------- keys / paths
+
+def org_root_for(ledger: Path, explicit: str = "") -> Path:
+    root = explicit or os.environ.get("ORG_ROOT", "")
+    if root:
+        return Path(root).resolve()
+    # Default layout: <ORG_ROOT>/desk/claims.jsonl
+    return ledger.resolve().parent.parent
+
+
+def normalize_folder(folder: str, org_root: Path) -> str:
+    folder = (folder or "").strip()
+    if not folder:
+        return ""
+    p = Path(folder)
+    if not p.is_absolute():
+        p = org_root / p
+    p = Path(os.path.normpath(str(p)))
+    try:
+        rel = p.relative_to(org_root)
+        return PurePosixPath(*rel.parts).as_posix() or "."
+    except ValueError:
+        return PurePosixPath(*p.parts).as_posix()
+
+
+def lock_key(norm_folder: str, topic: str) -> str:
+    if norm_folder:
+        basis = "folder:" + norm_folder
+        readable = norm_folder
+    else:
+        norm_topic = " ".join(topic.lower().split())
+        basis = "topic:" + norm_topic
+        readable = "topic-" + norm_topic
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", readable).strip("_")[:48] or "default"
+    return f"{prefix}-{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:16]}"
+
+
 def lock_dir_for(ledger: Path) -> Path:
     return ledger.parent / "locks"
 
 
-def lock_key(folder: str, topic: str) -> str:
-    raw = folder.strip().rstrip("/") or topic.strip().lower()
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_") or "default"
-    return safe[:120]
+def lock_path(ledger: Path, norm_folder: str, topic: str) -> Path:
+    return lock_dir_for(ledger) / (lock_key(norm_folder, topic) + ".lock")
 
 
-def lock_path(ledger: Path, folder: str, topic: str) -> Path:
-    return lock_dir_for(ledger) / (lock_key(folder, topic) + ".lock")
-
-
-def read_lock(path: Path) -> dict | None:
-    if not path.exists():
-        return None
+def read_json_file(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        txt = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"raw": "unreadable"}
+    try:
+        data = json.loads(txt)
+        return data if isinstance(data, dict) else {"raw": "unreadable"}
+    except json.JSONDecodeError:
         return {"raw": "unreadable"}
 
 
+def last_beat(payload: dict | None, path: Path, ref: datetime) -> datetime | None:
+    payload = payload or {}
+    for key in ("heartbeat", "started"):
+        dt = parse_ts(payload.get(key, ""), ref)
+        if dt is not None:
+            return dt
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=ref.tzinfo)
+    except FileNotFoundError:
+        return None
+
+
 def is_stale_file(path: Path, payload: dict | None, stale_hours: float, ref: datetime) -> bool:
-    started_raw = str((payload or {}).get("started", "")).strip()
-    if started_raw:
-        try:
-            started = datetime.fromisoformat(started_raw)
-        except ValueError:
-            started = None
-        else:
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=ref.tzinfo)
-            return (ref - started) >= timedelta(hours=stale_hours)
-    if not path.exists():
+    beat = last_beat(payload, path, ref)
+    if beat is None:
         return False
-    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=ref.tzinfo)
-    return (ref - mtime) >= timedelta(hours=stale_hours)
+    return (ref - beat) >= timedelta(hours=stale_hours)
 
 
-def acquire_lock(path: Path, payload: dict, stale_hours: float, ref: datetime) -> tuple[str, dict | None]:
-    """Atomically create the lock file. Returns (CLAIMED|CONFLICT|STALE_CLEARED, existing)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    try:
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
-        existing = read_lock(path)
-        if is_stale_file(path, existing, stale_hours, ref):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-            try:
-                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                return "CONFLICT", read_lock(path)
-            try:
-                os.write(fd, data.encode("utf-8"))
-            finally:
-                os.close(fd)
-            return "STALE_CLEARED", existing
-        return "CONFLICT", existing
-    try:
-        os.write(fd, data.encode("utf-8"))
-    finally:
-        os.close(fd)
-    return "CLAIMED", None
+def write_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
-def release_lock(path: Path) -> bool:
-    try:
-        os.unlink(path)
+# ---------------------------------------------------------------- ledger gate
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":  # os.kill(pid, 0) terminates processes on Windows; rely on age.
         return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _gate_is_stale(gate: Path) -> bool:
+    try:
+        age = time.time() - gate.stat().st_mtime
     except FileNotFoundError:
         return False
+    info = read_json_file(gate) or {}
+    if age > GATE_STALE_SECONDS:
+        return True
+    pid = info.get("pid")
+    if isinstance(pid, int) and info.get("host") == socket.gethostname():
+        return not _pid_alive(pid)
+    # Empty/unreadable gate (crashed between create and write).
+    return "pid" not in info and age > GATE_EMPTY_GRACE_SECONDS
+
+
+class LedgerGate:
+    """Exclusive gate for every read-modify-write of the ledger."""
+
+    def __init__(self, ledger: Path, wait: float = GATE_WAIT_SECONDS):
+        self.gate = Path(str(ledger) + ".gate")
+        self.wait = wait
+        self.fd: int | None = None
+
+    def __enter__(self) -> "LedgerGate":
+        self.gate.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + self.wait
+        while True:
+            try:
+                self.fd = os.open(str(self.gate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                os.write(self.fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                                              "at": iso(now_local())}).encode("utf-8"))
+                return self
+            except FileExistsError:
+                if _gate_is_stale(self.gate):
+                    stale_name = self.gate.with_name(self.gate.name + f".stale.{os.getpid()}.{time.time_ns()}")
+                    try:
+                        os.rename(self.gate, stale_name)  # atomic: one recoverer wins
+                        warn(f"recovered stale ledger gate {self.gate.name}")
+                        os.unlink(stale_name)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                if time.time() > deadline:
+                    raise TimeoutError(f"Timed out waiting for ledger gate {self.gate}")
+                time.sleep(0.02)
+
+    def __exit__(self, *exc) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+        try:
+            os.unlink(self.gate)
+        except FileNotFoundError:
+            pass
 
 
 def load_latest_claims(ledger: Path) -> dict[str, dict]:
+    """Newest line per id wins. Corrupt lines are skipped with a warning."""
     latest: dict[str, dict] = {}
     if not ledger.exists():
         return latest
-    for lineno, raw in enumerate(ledger.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw in enumerate(ledger.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         line = raw.strip()
         if not line:
             continue
         try:
             row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON at {ledger}:{lineno}: {exc}") from exc
+        except json.JSONDecodeError:
+            warn(f"skipped corrupt ledger line {ledger.name}:{lineno}")
+            continue
+        if not isinstance(row, dict):
+            warn(f"skipped non-object ledger line {ledger.name}:{lineno}")
+            continue
         cid = str(row.get("id", "")).strip()
         if cid:
             latest[cid] = row
     return latest
 
 
+def append_row(ledger: Path, row: dict) -> None:
+    """Append one JSONL row with a single write() + fsync. Caller holds the gate."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(row, ensure_ascii=False) + "\n"
+    with open(ledger, "a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() > 0:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":  # torn previous line: start a fresh line
+                data = "\n" + data
+        fh.seek(0, os.SEEK_END)
+        fh.write(data.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def next_claim_id(latest: dict[str, dict]) -> str:
-    nums = []
-    for cid in latest:
-        m = re.fullmatch(r"CLM-(\d+)", cid)
-        if m:
-            nums.append(int(m.group(1)))
+    nums = [int(m.group(1)) for cid in latest if (m := re.fullmatch(r"CLM-(\d+)", cid))]
     return f"CLM-{(max(nums) + 1) if nums else 1:03d}"
 
 
-def find_conflicts(
-    latest: dict[str, dict],
-    topic: str,
-    folder: str,
-    owner: str,
-    overlap_threshold: float = 0.5,
-    *,
-    stale_hours: float | None = None,
-    ref_time: datetime | None = None,
-    ledger: Path | None = None,
-) -> list[dict]:
+# ---------------------------------------------------------------- conflicts
+
+def find_conflicts(latest, topic, norm_folder, *, stale_hours, ref_time, ledger, org_root) -> list[dict]:
     req_tokens = tokenize(topic)
-    norm_folder = folder.strip().rstrip("/")
     conflicts = []
     for row in latest.values():
         if row.get("state") != "open":
             continue
-        if stale_hours is not None and ref_time is not None and ledger is not None:
-            lp = lock_path(ledger, str(row.get("folder", "")), str(row.get("topic", "")))
-            if is_stale_file(lp, read_lock(lp) or row, stale_hours, ref_time):
-                continue
-        row_folder = str(row.get("folder", "")).strip().rstrip("/")
+        row_folder = normalize_folder(str(row.get("folder", "")), org_root)
+        lp = lock_path(ledger, row_folder, str(row.get("topic", "")))
+        lock = read_json_file(lp)
+        if lock is None or lock.get("id") != row.get("id"):
+            continue  # ledger says open but it holds no lock: shown by `list` as lockless
+        if is_stale_file(lp, lock, stale_hours, ref_time):
+            continue
         if norm_folder and row_folder and norm_folder == row_folder:
             conflicts.append(row)
             continue
@@ -172,257 +313,303 @@ def find_conflicts(
             if req_tokens and row_tokens:
                 shared = req_tokens & row_tokens
                 denom = min(len(req_tokens), len(row_tokens))
-                if denom > 0 and (len(shared) / denom) >= overlap_threshold:
+                if denom and len(shared) / denom >= 0.5:
                     conflicts.append(row)
     return conflicts
 
 
-def append_row(ledger: Path, row: dict) -> None:
-    """Append one JSONL row, taking a short O_EXCL lock on the ledger itself."""
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    gate = Path(str(ledger) + ".lock")
-    deadline = time.time() + 5
-    fd = None
-    while True:
-        try:
-            fd = os.open(str(gate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            break
-        except FileExistsError:
-            if time.time() > deadline:
-                # Stale gate: if older than 30s, clear and retry once more.
-                try:
-                    if time.time() - gate.stat().st_mtime > 30:
-                        gate.unlink()
-                        continue
-                except FileNotFoundError:
-                    continue
-                raise TimeoutError(f"Timed out waiting for {gate}")
-            time.sleep(0.05)
-    try:
-        with ledger.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-    finally:
-        os.close(fd)
-        try:
-            os.unlink(gate)
-        except FileNotFoundError:
-            pass
-
-
-def check_halt(halt_file: Path) -> bool:
-    return halt_file.exists()
-
-
 def emit(obj: dict, *, stream=sys.stdout) -> None:
+    if _WARNINGS:
+        obj = dict(obj, warnings=list(_WARNINGS))
     print(json.dumps(obj, indent=2), file=stream)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_list(args, ledger, org_root, ref) -> int:
+    latest = load_latest_claims(ledger)
+    rows, held = [], set()
+    for cid in sorted(latest):
+        row = latest[cid]
+        if not args.all and row.get("state") != "open":
+            continue
+        item = dict(row)
+        if row.get("state") == "open":
+            nf = normalize_folder(str(row.get("folder", "")), org_root)
+            lp = lock_path(ledger, nf, str(row.get("topic", "")))
+            lock = read_json_file(lp)
+            item["lock_file"] = str(lp)
+            item["lock_held"] = bool(lock and lock.get("id") == cid)
+            item["stale"] = is_stale_file(lp, lock or row, args.stale_hours, ref)
+            if item["lock_held"]:
+                held.add(lp.name)
+        rows.append(item)
+    orphans = []
+    ld = lock_dir_for(ledger)
+    if ld.exists():
+        for lp in sorted(ld.glob("*.lock")):
+            if lp.name not in held:
+                lock = read_json_file(lp) or {}
+                orphans.append({"lock_file": str(lp), "id": lock.get("id"), "owner": lock.get("owner")})
+    emit({"count": sum(1 for r in rows if r.get("state") == "open"), "claims": rows,
+          "orphan_locks": orphans})
+    return EXIT_OK
+
+
+def cmd_check(args, ledger, org_root, ref) -> int:
+    nf = normalize_folder(args.folder, org_root)
+    conflicts = find_conflicts(load_latest_claims(ledger), args.topic, nf, stale_hours=args.stale_hours,
+                               ref_time=ref, ledger=ledger, org_root=org_root)
+    emit({"status": "CONFLICT" if conflicts else "FREE", "conflicts": conflicts})
+    return EXIT_CONFLICT if conflicts else EXIT_OK
+
+
+def _reclaim(lp: Path, latest: dict, ledger: Path, stale_hours: float, ref: datetime) -> tuple[bool, dict | None]:
+    """Lock exists. Reclaim it atomically if stale or orphaned. Caller holds the gate."""
+    existing = read_json_file(lp)
+    if existing is None:
+        return True, None
+    eid = str(existing.get("id", ""))
+    orphan = not eid or latest.get(eid, {}).get("state") != "open"
+    if not orphan and not is_stale_file(lp, existing, stale_hours, ref):
+        return False, existing
+    stale_name = lp.with_name(lp.name + f".stale.{os.getpid()}.{time.time_ns()}")
+    try:
+        os.rename(lp, stale_name)  # atomic: exactly one reclaimer wins
+    except FileNotFoundError:
+        return True, None
+    moved = read_json_file(stale_name) or {}
+    if str(moved.get("id", "")) != eid:  # someone replaced it between read and rename: put it back
+        try:
+            os.link(stale_name, lp)
+            os.unlink(stale_name)
+        except (FileExistsError, OSError):
+            pass
+        return False, moved
+    os.unlink(stale_name)
+    return True, dict(existing, _reason="orphan lock recovered" if orphan else "stale lock reclaimed")
+
+
+def cmd_claim(args, ledger, org_root, ref) -> int:
+    nf = normalize_folder(args.folder, org_root)
+    lp = lock_path(ledger, nf, args.topic)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with LedgerGate(ledger):
+        latest = load_latest_claims(ledger)
+        conflicts = find_conflicts(latest, args.topic, nf, stale_hours=args.stale_hours,
+                                   ref_time=ref, ledger=ledger, org_root=org_root)
+        if conflicts:
+            emit({"status": "CONFLICT", "conflicts": conflicts, "lock_file": str(lp)})
+            return EXIT_CONFLICT
+        reclaimed = None
+        if lp.exists():
+            ok, info = _reclaim(lp, latest, ledger, args.stale_hours, ref)
+            if not ok:
+                emit({"status": "CONFLICT", "conflicts": [info] if info else [], "lock_file": str(lp)})
+                return EXIT_CONFLICT
+            reclaimed = info
+        cid = args.claim_id.strip() or next_claim_id(latest)
+        if cid in latest and latest[cid].get("state") == "open":
+            emit({"status": "ERROR", "error": f"claim id {cid} is already open"}, stream=sys.stderr)
+            return EXIT_ERR
+        stamp = iso(now_local())
+        row = {"id": cid, "topic": args.topic.strip(), "owner": args.owner.strip(),
+               "agent_id": args.agent_id.strip(), "started": stamp, "heartbeat": stamp,
+               "folder": nf, "done_when": args.done_when.strip(), "state": "open", "lock_file": str(lp)}
+        created = False
+        ok = False
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            created = True
+            try:
+                os.write(fd, (json.dumps(row, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if reclaimed:
+                old_id = str(reclaimed.get("id", ""))
+                if old_id in latest and latest[old_id].get("state") == "open":
+                    dropped = dict(latest[old_id], state="dropped", closed_at=stamp,
+                                   reason=reclaimed.get("_reason", "stale lock reclaimed"))
+                    append_row(ledger, dropped)
+            append_row(ledger, row)
+            ok = True
+        except FileExistsError:
+            emit({"status": "CONFLICT", "conflicts": [read_json_file(lp) or {}], "lock_file": str(lp)})
+            return EXIT_CONFLICT
+        finally:
+            if created and not ok:  # roll back: never leave a lock without a ledger row
+                try:
+                    if (read_json_file(lp) or {}).get("id") == cid:
+                        os.unlink(lp)
+                except FileNotFoundError:
+                    pass
+    emit({"status": "CLAIMED", "claim": row, "stale_cleared": bool(reclaimed)})
+    return EXIT_OK
+
+
+def _owned_lock(ledger, org_root, row) -> Path:
+    return lock_path(ledger, normalize_folder(str(row.get("folder", "")), org_root), str(row.get("topic", "")))
+
+
+def cmd_renew(args, ledger, org_root, ref) -> int:
+    with LedgerGate(ledger):
+        latest = load_latest_claims(ledger)
+        row = latest.get(args.claim_id)
+        if not row or row.get("state") != "open":
+            emit({"status": "NOT_FOUND", "id": args.claim_id}, stream=sys.stderr)
+            return EXIT_ERR
+        if row.get("owner") != args.owner:
+            emit({"status": "NOT_OWNER", "id": args.claim_id}, stream=sys.stderr)
+            return EXIT_NOT_OWNER
+        lp = _owned_lock(ledger, org_root, row)
+        lock = read_json_file(lp)
+        if not lock or lock.get("id") != args.claim_id:
+            emit({"status": "LOCK_LOST", "id": args.claim_id}, stream=sys.stderr)
+            return EXIT_CONFLICT
+        lock["heartbeat"] = iso(now_local())
+        write_atomic(lp, lock)
+    emit({"status": "RENEWED", "id": args.claim_id, "heartbeat": lock["heartbeat"]})
+    return EXIT_OK
+
+
+def cmd_release(args, ledger, org_root, ref, halted: bool) -> int:
+    with LedgerGate(ledger):
+        latest = load_latest_claims(ledger)
+        cid = (args.claim_id or "").strip()
+        if not cid and args.folder:
+            nf = normalize_folder(args.folder, org_root)
+            for row in latest.values():
+                if row.get("state") == "open" and normalize_folder(str(row.get("folder", "")), org_root) == nf:
+                    cid = row["id"]
+                    break
+        row = latest.get(cid)
+        if not row:
+            emit({"status": "NOT_FOUND", "id": cid, "folder": args.folder}, stream=sys.stderr)
+            return EXIT_ERR
+        if row.get("state") != "open":
+            emit({"status": "ALREADY_CLOSED", "id": cid, "state": row.get("state")}, stream=sys.stderr)
+            return EXIT_ERR
+        if row.get("owner") != args.owner and not args.force:
+            emit({"status": "NOT_OWNER", "id": cid, "hint": "use --force to override (logged)"}, stream=sys.stderr)
+            return EXIT_NOT_OWNER
+        updated = dict(row)
+        updated["state"] = args.state if args.command == "close" else "released"
+        if getattr(args, "proof", ""):
+            updated["proof"] = args.proof.strip()
+        updated["closed_at"] = iso(now_local())
+        updated["closed_by"] = args.owner
+        if args.force and row.get("owner") != args.owner:
+            updated["forced"] = True
+        if halted:
+            updated["under_halt"] = True
+        if args.reason:
+            updated["reason"] = args.reason.strip()
+        lp = _owned_lock(ledger, org_root, row)
+        lock = read_json_file(lp)
+        if lock and lock.get("id") == cid:  # only ever delete our own lock
+            os.unlink(lp)
+        append_row(ledger, updated)
+    emit({"status": "RELEASED" if args.command == "release" else "CLOSED", "claim": updated})
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Claim lock and append-only claim ledger (standard library only).")
+    parser.add_argument("--ledger", default="./desk/claims.jsonl")
+    parser.add_argument("--halt-file", default="./desk/HALT")
+    parser.add_argument("--org-root", default="", help="Folder keys resolve relative to this (default: $ORG_ROOT or ledger/../..)")
+    parser.add_argument("--stale-hours", type=float, default=24.0, help="Hours since last heartbeat before a lock is stale")
+    parser.add_argument("--self-test", action="store_true")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("list", help="List open claims, stale flags and orphan locks")
+    p.add_argument("--all", action="store_true")
+
+    p = sub.add_parser("check")
+    p.add_argument("--topic", required=True)
+    p.add_argument("--folder", default="")
+    p.add_argument("--owner", required=True)
+
+    p = sub.add_parser("claim")
+    p.add_argument("--id", dest="claim_id", default="")
+    p.add_argument("--topic", required=True)
+    p.add_argument("--owner", required=True)
+    p.add_argument("--agent-id", default="unknown")
+    p.add_argument("--folder", default="")
+    p.add_argument("--done-when", required=True)
+
+    p = sub.add_parser("renew", help="Heartbeat: keep a long-running claim from going stale")
+    p.add_argument("--id", dest="claim_id", required=True)
+    p.add_argument("--owner", required=True)
+
+    for name in ("release", "close"):
+        p = sub.add_parser(name)
+        p.add_argument("--id", dest="claim_id", default="")
+        p.add_argument("--folder", default="")
+        p.add_argument("--owner", required=True, help="Must match the claim owner unless --force")
+        p.add_argument("--force", action="store_true", help="Release someone else's claim (logged)")
+        p.add_argument("--reason", default="")
+        if name == "close":
+            p.add_argument("--state", choices=["done", "dropped", "released"], default="done")
+            p.add_argument("--proof", default="")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    _WARNINGS.clear()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if not args.command:
+        parser.print_help()
+        return EXIT_OK
+    ledger = Path(args.ledger)
+    org_root = org_root_for(ledger, args.org_root)
+    ref = now_local()
+    halted = Path(args.halt_file).exists()
+    try:
+        if args.command == "list":
+            return cmd_list(args, ledger, org_root, ref)
+        if args.command == "check":
+            return cmd_check(args, ledger, org_root, ref)
+        if args.command in {"release", "close"}:
+            return cmd_release(args, ledger, org_root, ref, halted)
+        if halted:
+            emit({"status": "HALTED", "halt_file": str(args.halt_file)}, stream=sys.stderr)
+            return EXIT_HALTED
+        if args.command == "claim":
+            return cmd_claim(args, ledger, org_root, ref)
+        if args.command == "renew":
+            return cmd_renew(args, ledger, org_root, ref)
+    except TimeoutError as exc:
+        emit({"status": "GATE_TIMEOUT", "error": str(exc)}, stream=sys.stderr)
+        return EXIT_GATE
+    return EXIT_ERR
 
 
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        ledger = root / "desk" / "claims.jsonl"
-        halt = root / "desk" / "HALT"
-        halt.parent.mkdir(parents=True, exist_ok=True)
-
-        halt.write_text("STOP\n", encoding="utf-8")
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt),
-                   "claim", "--topic", "blocked", "--owner", "a", "--done-when", "x", "--folder", "work/a"])
-        assert rc == 3, f"HALT should block claims, got {rc}"
+        ledger, halt = root / "desk" / "claims.jsonl", root / "desk" / "HALT"
+        base = ["--ledger", str(ledger), "--halt-file", str(halt)]
+        halt.parent.mkdir(parents=True)
+        halt.write_text("STOP\n")
+        assert main(base + ["claim", "--topic", "t", "--owner", "a", "--done-when", "x", "--folder", "w/a"]) == 3
         halt.unlink()
-
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt),
-                   "claim", "--topic", "First task", "--owner", "bot-a",
-                   "--done-when", "shipped", "--folder", "work/a"])
-        assert rc == 0, f"first claim should succeed, got {rc}"
-        latest = load_latest_claims(ledger)
-        assert "CLM-001" in latest and latest["CLM-001"]["state"] == "open"
-        lp = lock_path(ledger, "work/a", "First task")
-        assert lp.exists(), "lock file should exist after claim"
-
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt),
-                   "claim", "--topic", "Second task", "--owner", "bot-b",
-                   "--done-when", "shipped", "--folder", "work/a"])
-        assert rc == 2, f"second claim should fail, got {rc}"
-
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt),
-                   "release", "--id", "CLM-001"])
-        assert rc == 0, f"release should succeed, got {rc}"
-        assert not lp.exists(), "lock file should be gone after release"
-        latest = load_latest_claims(ledger)
-        assert latest["CLM-001"]["state"] == "released"
-
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt),
-                   "claim", "--topic", "Second task", "--owner", "bot-b",
-                   "--done-when", "shipped", "--folder", "work/a"])
-        assert rc == 0, f"claim after release should succeed, got {rc}"
-
-        # stale: backdate the new lock and confirm a later claim clears it
-        lp2 = lock_path(ledger, "work/a", "Second task")
-        payload = json.loads(lp2.read_text(encoding="utf-8"))
-        payload["started"] = (datetime.now().astimezone() - timedelta(hours=30)).isoformat(timespec="seconds")
-        lp2.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        # also mark ledger row old so list flags it
-        rc = main(["--ledger", str(ledger), "--halt-file", str(halt), "--stale-hours", "24",
-                   "claim", "--topic", "Third", "--owner", "bot-c",
-                   "--done-when", "shipped", "--folder", "work/a"])
-        assert rc == 0, f"stale lock should be reclaimable, got {rc}"
-
-    print("SELF-TEST PASS: halt-gate, claim, second-claim-fails, release, reclaim-after-release, stale-reclaim")
+        assert main(base + ["claim", "--topic", "t", "--owner", "a", "--done-when", "x", "--folder", "w/a"]) == 0
+        assert main(base + ["claim", "--topic", "u", "--owner", "b", "--done-when", "x", "--folder", "./w/a"]) == 2
+        assert main(base + ["release", "--id", "CLM-001", "--owner", "b"]) == 4
+        assert main(base + ["renew", "--id", "CLM-001", "--owner", "a"]) == 0
+        assert main(base + ["release", "--id", "CLM-001", "--owner", "a"]) == 0
+        assert main(base + ["claim", "--topic", "u", "--owner", "b", "--done-when", "x", "--folder", "w/a"]) == 0
+        assert main(base + ["release", "--id", "CLM-001", "--owner", "a"]) == 1  # double release refused
+        assert lock_path(ledger, "w/a", "").exists()
+    print("SELF-TEST PASS: halt-gate, claim, path-normalized conflict, owner check, renew, release, double-release refused")
     return 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Atomic claim lock and append-only claim ledger (standard library only)."
-    )
-    parser.add_argument("--ledger", default="./desk/claims.jsonl", help="Path to append-only claims.jsonl")
-    parser.add_argument("--halt-file", default="./desk/HALT", help="Path to HALT sentinel file")
-    parser.add_argument("--stale-hours", type=float, default=24.0,
-                        help="Hours before an open lock is treated as stale and can be reclaimed")
-    parser.add_argument("--self-test", action="store_true", help="Run offline self-test suite")
-
-    sub = parser.add_subparsers(dest="command")
-
-    p_list = sub.add_parser("list", help="List open claims and flag stale ones")
-    p_list.add_argument("--all", action="store_true", help="Include released, done, and dropped claims")
-
-    p_check = sub.add_parser("check", help="Check whether a topic or folder is already claimed")
-    p_check.add_argument("--topic", required=True)
-    p_check.add_argument("--folder", default="")
-    p_check.add_argument("--owner", required=True)
-
-    p_claim = sub.add_parser("claim", help="Acquire an exclusive lock and append an open claim")
-    p_claim.add_argument("--id", dest="claim_id", default="")
-    p_claim.add_argument("--topic", required=True)
-    p_claim.add_argument("--owner", required=True)
-    p_claim.add_argument("--agent-id", default="unknown")
-    p_claim.add_argument("--folder", default="")
-    p_claim.add_argument("--done-when", required=True)
-
-    p_release = sub.add_parser("release", help="Release a claim by id or folder and remove its lock file")
-    p_release.add_argument("--id", dest="claim_id", default="")
-    p_release.add_argument("--folder", default="")
-    p_release.add_argument("--reason", default="")
-
-    p_close = sub.add_parser("close", help="Alias of release; append a done or dropped row")
-    p_close.add_argument("--id", dest="claim_id", default="")
-    p_close.add_argument("--folder", default="")
-    p_close.add_argument("--state", choices=["done", "dropped", "released"], default="done")
-    p_close.add_argument("--proof", default="")
-    p_close.add_argument("--reason", default="")
-
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if args.self_test:
-        return run_self_test()
-
-    if not args.command:
-        parser.print_help()
-        return 0
-
-    ledger = Path(args.ledger)
-    halt_file = Path(args.halt_file)
-    latest = load_latest_claims(ledger)
-    ref_time = datetime.now().astimezone()
-
-    if args.command == "list":
-        rows = []
-        for cid in sorted(latest):
-            row = latest[cid]
-            if not args.all and row.get("state") != "open":
-                continue
-            item = dict(row)
-            lp = lock_path(ledger, str(row.get("folder", "")), str(row.get("topic", "")))
-            item["stale"] = is_stale_file(lp, read_lock(lp) or row, args.stale_hours, ref_time)
-            item["lock_file"] = str(lp)
-            rows.append(item)
-        emit({"count": len(rows), "claims": rows})
-        return 0
-
-    if args.command == "check":
-        conflicts = find_conflicts(
-            latest, args.topic, args.folder, args.owner,
-            stale_hours=args.stale_hours, ref_time=ref_time, ledger=ledger,
-        )
-        status = "CONFLICT" if conflicts else "FREE"
-        emit({"status": status, "conflicts": conflicts})
-        return 2 if conflicts else 0
-
-    if check_halt(halt_file):
-        emit({"status": "HALTED", "halt_file": str(halt_file)}, stream=sys.stderr)
-        return 3
-
-    if args.command == "claim":
-        conflicts = find_conflicts(
-            latest, args.topic, args.folder, args.owner,
-            stale_hours=args.stale_hours, ref_time=ref_time, ledger=ledger,
-        )
-        lp = lock_path(ledger, args.folder, args.topic)
-        cid = args.claim_id.strip() or next_claim_id(latest)
-        row = {
-            "id": cid,
-            "topic": args.topic.strip(),
-            "owner": args.owner.strip(),
-            "agent_id": args.agent_id.strip(),
-            "started": now_local_iso(),
-            "folder": args.folder.strip(),
-            "done_when": args.done_when.strip(),
-            "state": "open",
-            "lock_file": str(lp),
-        }
-        status, existing = acquire_lock(lp, row, args.stale_hours, ref_time)
-        if status == "CONFLICT" or conflicts:
-            emit({
-                "status": "CONFLICT",
-                "conflicts": conflicts or ([existing] if existing else []),
-                "lock_file": str(lp),
-            })
-            return 2
-        if status == "STALE_CLEARED" and existing:
-            stale_id = str((existing or {}).get("id", "")).strip()
-            if stale_id and stale_id in latest and latest[stale_id].get("state") == "open":
-                dropped = dict(latest[stale_id])
-                dropped["state"] = "dropped"
-                dropped["closed_at"] = now_local_iso()
-                dropped["reason"] = "stale lock reclaimed"
-                append_row(ledger, dropped)
-        append_row(ledger, row)
-        emit({"status": "CLAIMED", "claim": row, "stale_cleared": status == "STALE_CLEARED"})
-        return 0
-
-    if args.command in {"release", "close"}:
-        cid = (args.claim_id or "").strip()
-        folder = (args.folder or "").strip()
-        if not cid and folder:
-            for row in latest.values():
-                if row.get("state") == "open" and str(row.get("folder", "")).strip().rstrip("/") == folder.rstrip("/"):
-                    cid = row["id"]
-                    break
-        if not cid or cid not in latest:
-            emit({"status": "NOT_FOUND", "id": cid, "folder": folder}, stream=sys.stderr)
-            return 1
-        updated = dict(latest[cid])
-        if args.command == "close":
-            updated["state"] = args.state
-            if getattr(args, "proof", ""):
-                updated["proof"] = args.proof.strip()
-        else:
-            updated["state"] = "released"
-        updated["closed_at"] = now_local_iso()
-        if getattr(args, "reason", ""):
-            updated["reason"] = args.reason.strip()
-        lp = lock_path(ledger, str(updated.get("folder", "")), str(updated.get("topic", "")))
-        release_lock(lp)
-        append_row(ledger, updated)
-        emit({"status": "RELEASED" if args.command == "release" else "CLOSED", "claim": updated})
-        return 0
-
-    return 1
 
 
 if __name__ == "__main__":
