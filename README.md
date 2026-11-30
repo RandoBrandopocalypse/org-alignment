@@ -2,6 +2,8 @@
 
 ![status: experimental](https://img.shields.io/badge/status-experimental-orange) ![active development](https://img.shields.io/badge/active-development-blue) [![tests](https://github.com/RandoBrandopocalypse/org-alignment/actions/workflows/tests.yml/badge.svg)](.github/workflows/tests.yml)
 
+**No group chat required:** one router takes every ask, dispatches 1:1 to specialists, and returns one brief ([ONE-FRONT-DOOR-ROUTER.md](ONE-FRONT-DOOR-ROUTER.md)). Agents that sleep between runs stay in sync with a one-table journal ([wake_journal_minimal.sql](wake_journal_minimal.sql)).
+
 **What it is:** templates and a small lock tool for keeping a team of AI agents tidy: short charters, one approval rule, a claims lock so two agents never do the same job, and a weekly hygiene routine.
 **Who it's for:** anyone running several agents for one owner.
 **Requires:** Python 3.10+ (standard library only) for `claim_lock.py`; bash for the optional `claim.sh` wrapper (on Windows, call `python templates/claim_lock.py` directly). The skills assume a multi-agent platform; see the adapter table below.
