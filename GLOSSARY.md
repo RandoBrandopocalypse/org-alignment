@@ -22,3 +22,5 @@
 | **Ask ledger** | `asks.jsonl`: one row per open question to the owner, one owner per question. |
 | **DELETE-READY** | A flag on an agent the owner plans to remove. |
 | **`<ORG_ROOT>`** | The shared org folder. Folder keys in claims are resolved relative to it. |
+| **Exclusive lock file (`O_EXCL`)** | A file the operating system refuses to create if it already exists, so only one agent can hold a claim. |
+| **Torn line** | A half-written line at the end of a log file, left by a crash. The lock tool skips it instead of failing. |
