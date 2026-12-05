@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from collections import Counter
 from pathlib import Path
 
@@ -43,6 +44,11 @@ def _stale_worker(ledger: str, i: int, q) -> None:
 
 class ClaimLockTests(unittest.TestCase):
     def setUp(self):
+        # The README quickstart exports ORG_ROOT; these tests build their own root, so ignore it.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("ORG_ROOT", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.desk = self.root / "desk"

@@ -14,7 +14,7 @@ Part of **keymaker**, a small portfolio of checkable agent-safety tools (see the
 ## 2-minute quickstart
 
 ```bash
-git clone <this repo> && cd org-alignment
+git clone https://github.com/RandoBrandopocalypse/org-alignment && cd org-alignment
 python3 templates/claim_lock.py --self-test
 export ORG_ROOT=$(mktemp -d) && mkdir -p "$ORG_ROOT/desk"
 bash templates/claim.sh claim --topic "write launch notes" --owner agent-a --done-when "notes merged" --folder docs/launch
