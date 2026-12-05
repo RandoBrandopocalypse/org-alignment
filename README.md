@@ -9,7 +9,7 @@
 **Requires:** Python 3.10+ (standard library only) for `claim_lock.py`; bash for the optional `claim.sh` wrapper (on Windows, call `python templates/claim_lock.py` directly). The skills assume a multi-agent platform; see the adapter table below.
 **Words you might not know:** [GLOSSARY.md](GLOSSARY.md). **Canonical rules:** [SPEC.md](SPEC.md) (approval tiers A0/A1/A2, source tiers S0–S5, the one claims protocol).
 
-Part of **keymaker**, a small portfolio of checkable agent-safety tools (see the RandoBrandopocalypse profile README).
+Part of **keymaker**, a small portfolio of checkable agent-safety tools (see the [RandoBrandopocalypse profile](https://github.com/RandoBrandopocalypse)).
 
 ## 2-minute quickstart
 
