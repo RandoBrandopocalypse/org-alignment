@@ -257,14 +257,16 @@ class LedgerGate:
         self.wait = wait
         self.token = f"{os.getpid()}.{time.time_ns()}"
 
-    def _create(self, body: bytes, tmp: Path) -> None:
+    def _place(self, src: Path) -> None:
+        """Create the gate with src's contents. Never replaces an existing gate."""
         try:
-            os.link(tmp, self.gate)
+            os.link(src, self.gate)
             return
         except _BUSY:
             raise
         except OSError:  # filesystem without hard links
             pass
+        body = src.read_bytes()
         fd = os.open(str(self.gate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         try:
             os.write(fd, body)
@@ -279,15 +281,9 @@ class LedgerGate:
             return
         if (read_json_file(stale_name) or {}).get("token") != stale.get("token"):
             try:  # a new holder's gate replaced the stale one after we looked: put it back
-                os.link(stale_name, self.gate)
-            except FileExistsError:
-                pass
+                self._place(stale_name)
             except OSError:
-                try:
-                    os.rename(stale_name, self.gate)
-                    return
-                except OSError:
-                    pass
+                pass
         else:
             warn(f"recovered stale ledger gate {self.gate.name}")
         _unlink_retry(stale_name)
@@ -302,7 +298,7 @@ class LedgerGate:
         try:
             while True:
                 try:
-                    self._create(body, tmp)
+                    self._place(tmp)
                     return self
                 except _BUSY:
                     stale = _gate_is_stale(self.gate)
