@@ -274,6 +274,8 @@ class LedgerGate:
             os.close(fd)
 
     def _recover(self, stale: dict) -> None:
+        if (read_json_file(self.gate) or {}).get("token") != stale.get("token"):
+            return  # replaced since we looked (a waiter can be paused between reading the gate and deciding)
         stale_name = self.gate.with_name(self.gate.name + f".stale.{os.getpid()}.{time.time_ns()}")
         try:
             os.rename(self.gate, stale_name)  # atomic: one recoverer wins

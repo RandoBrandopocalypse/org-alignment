@@ -267,32 +267,48 @@ class ClaimLockTests(unittest.TestCase):
         self.assertTrue(gate.exists(), "releasing must not delete another holder's gate")
 
     def test_F09_gate_recovery_keeps_a_gate_that_replaced_the_stale_one(self):
+        gate = Path(str(self.ledger) + ".gate")
+        real_rename = os.rename
+        orig_is_stale = cl._gate_is_stale
+        moved_live = []
+
+        def make_live():
+            gate.unlink()
+            gate.write_text(json.dumps({"pid": os.getpid(), "host": cl.socket.gethostname(), "token": "live"}))
+
         def no_hard_links(*a, **k):
             raise OSError(95, "hard links not supported")
 
         for hard_links in (True, False):
-            with self.subTest(hard_links=hard_links), \
-                    mock.patch.object(cl.os, "link", os.link if hard_links else no_hard_links):
-                gate = Path(str(self.ledger) + ".gate")
-                gate.write_text(json.dumps({"pid": 1, "host": "elsewhere", "token": "dead"}))
-                old = time.time() - (cl.GATE_STALE_SECONDS + 5)
-                os.utime(gate, (old, old))
-                orig = cl._gate_is_stale
-
+            for when in ("after check", "during rename"):
                 def replaced_after_check(g):
-                    r = orig(g)
-                    if r:
-                        g.unlink()
-                        g.write_text(json.dumps({"pid": os.getpid(), "host": cl.socket.gethostname(),
-                                                 "token": "live"}))
+                    r = orig_is_stale(g)
+                    if r and when == "after check":
+                        make_live()
                     return r
 
-                with mock.patch.object(cl, "_gate_is_stale", replaced_after_check), \
-                        self.assertRaises(TimeoutError):
-                    with cl.LedgerGate(self.ledger, wait=0.3):
-                        pass
-                self.assertEqual(json.loads(gate.read_text())["token"], "live")
-                gate.unlink()
+                def rename(src, dst):
+                    if ".stale." in str(dst):
+                        if when == "during rename" and json.loads(gate.read_text())["token"] == "dead":
+                            make_live()
+                        moved_live.append(json.loads(gate.read_text())["token"] == "live")
+                    real_rename(src, dst)
+
+                moved_live.clear()
+                with self.subTest(hard_links=hard_links, replaced=when), \
+                        mock.patch.object(cl.os, "link", os.link if hard_links else no_hard_links), \
+                        mock.patch.object(cl.os, "rename", rename), \
+                        mock.patch.object(cl, "_gate_is_stale", replaced_after_check):
+                    gate.write_text(json.dumps({"pid": 1, "host": "elsewhere", "token": "dead"}))
+                    old = time.time() - (cl.GATE_STALE_SECONDS + 5)
+                    os.utime(gate, (old, old))
+                    with self.assertRaises(TimeoutError):
+                        with cl.LedgerGate(self.ledger, wait=0.3):
+                            pass
+                    self.assertEqual(json.loads(gate.read_text())["token"], "live")
+                    if when == "after check":
+                        self.assertNotIn(True, moved_live, "a gate replaced after the stale check must not be moved")
+                    gate.unlink()
 
     # T8 residual (2026-11-28): a claim hard-killed (SIGKILL, so no `finally`) after its lock was
     # created but before its ledger row was written leaves a lock with no open row. Before the fix
