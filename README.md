@@ -53,5 +53,6 @@ The skills were written on one agent platform. Map these to your own:
 | `profile.json`, `group.json` | Wherever your platform stores each agent's instructions and room membership |
 | `store.db`, memories | The agent's private storage; never copied by these routines |
 | approval card | Any UI where the owner approves one exact action |
+| `MANIFEST.md`, `claims.jsonl` | Files these routines and the claim lock create in your org folder |
 
 License: MIT (see LICENSE). Changes: [CHANGELOG.md](CHANGELOG.md). Security reports: [SECURITY.md](SECURITY.md).
