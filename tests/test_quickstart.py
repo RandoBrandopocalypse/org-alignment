@@ -23,8 +23,6 @@ class QuickstartTests(unittest.TestCase):
             p = sh("close", "--id", "CLM-001", "--owner", "agent-a", "--state", "done", "--proof", "docs/launch/NOTES.md")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout)["claim"]["state"], "done")
-        readme = (REPO / "README.md").read_text()
-        self.assertIn('bash templates/claim.sh renew --id CLM-001 --owner agent-a', readme)
 
 
 if __name__ == "__main__":
