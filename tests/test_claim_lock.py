@@ -42,6 +42,24 @@ def _stale_worker(ledger: str, i: int, q) -> None:
     q.put(rc)
 
 
+def _stalled_gate_worker(ledger: str, q) -> None:
+    orig = cl.socket.gethostname
+
+    def stall():
+        cl.socket.gethostname = orig
+        time.sleep(1.5)  # a holder descheduled while taking the gate (seen on loaded macOS runners)
+        return orig()
+
+    cl.socket.gethostname = stall
+    cl.GATE_EMPTY_GRACE_SECONDS = 0.5
+    q.put("go")
+    with cl.LedgerGate(Path(ledger)):
+        t_in = time.time()
+        time.sleep(0.5)
+        t_out = time.time()
+    q.put((t_in, t_out))
+
+
 class ClaimLockTests(unittest.TestCase):
     def setUp(self):
         # The README quickstart exports ORG_ROOT; these tests build their own root, so ignore it.
@@ -222,6 +240,75 @@ class ClaimLockTests(unittest.TestCase):
         self.assertEqual(rc, 0, data)
         self.assertLess(time.time() - t0, 5)
         self.assertFalse(gate.exists())
+
+    # F09 on macOS CI: a holder stalled between creating the gate and writing its pid left an empty
+    # gate that waiters took as crashed after GATE_EMPTY_GRACE_SECONDS, so two claims shared one id.
+    def test_F09_stalled_gate_holder_is_not_overlapped(self):
+        ctx = mp.get_context("fork" if os.name != "nt" else "spawn")
+        q = ctx.Queue()
+        child = ctx.Process(target=_stalled_gate_worker, args=(str(self.ledger), q))
+        child.start()
+        self.assertEqual(q.get(timeout=60), "go")
+        time.sleep(0.1)
+        with mock.patch.object(cl, "GATE_EMPTY_GRACE_SECONDS", 0.5), cl.LedgerGate(self.ledger):
+            p_in = time.time()
+            time.sleep(2.0)
+            p_out = time.time()
+        c_in, c_out = q.get(timeout=60)
+        child.join(60)
+        self.assertTrue(c_in >= p_out or c_out <= p_in,
+                        f"two gate holders overlapped: parent {p_in:.2f}-{p_out:.2f}, child {c_in:.2f}-{c_out:.2f}")
+
+    def test_F09_gate_release_keeps_a_gate_it_does_not_own(self):
+        gate = Path(str(self.ledger) + ".gate")
+        with cl.LedgerGate(self.ledger):
+            gate.unlink()
+            gate.write_text(json.dumps({"pid": os.getpid(), "host": "elsewhere", "token": "other"}))
+        self.assertTrue(gate.exists(), "releasing must not delete another holder's gate")
+
+    def test_F09_gate_recovery_keeps_a_gate_that_replaced_the_stale_one(self):
+        gate = Path(str(self.ledger) + ".gate")
+        real_rename = os.rename
+        orig_is_stale = cl._gate_is_stale
+        moved_live = []
+
+        def make_live():
+            gate.unlink()
+            gate.write_text(json.dumps({"pid": os.getpid(), "host": cl.socket.gethostname(), "token": "live"}))
+
+        def no_hard_links(*a, **k):
+            raise OSError(95, "hard links not supported")
+
+        for hard_links in (True, False):
+            for when in ("after check", "during rename"):
+                def replaced_after_check(g):
+                    r = orig_is_stale(g)
+                    if r and when == "after check":
+                        make_live()
+                    return r
+
+                def rename(src, dst):
+                    if ".stale." in str(dst):
+                        if when == "during rename" and json.loads(gate.read_text())["token"] == "dead":
+                            make_live()
+                        moved_live.append(json.loads(gate.read_text())["token"] == "live")
+                    real_rename(src, dst)
+
+                moved_live.clear()
+                with self.subTest(hard_links=hard_links, replaced=when), \
+                        mock.patch.object(cl.os, "link", os.link if hard_links else no_hard_links), \
+                        mock.patch.object(cl.os, "rename", rename), \
+                        mock.patch.object(cl, "_gate_is_stale", replaced_after_check):
+                    gate.write_text(json.dumps({"pid": 1, "host": "elsewhere", "token": "dead"}))
+                    old = time.time() - (cl.GATE_STALE_SECONDS + 5)
+                    os.utime(gate, (old, old))
+                    with self.assertRaises(TimeoutError):
+                        with cl.LedgerGate(self.ledger, wait=0.3):
+                            pass
+                    self.assertEqual(json.loads(gate.read_text())["token"], "live")
+                    if when == "after check":
+                        self.assertNotIn(True, moved_live, "a gate replaced after the stale check must not be moved")
+                    gate.unlink()
 
     # T8 residual (2026-11-28): a claim hard-killed (SIGKILL, so no `finally`) after its lock was
     # created but before its ledger row was written leaves a lock with no open row. Before the fix

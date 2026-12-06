@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Fixed: parallel claims could rarely get the same claim ID (seen on loaded macOS CI runners). A claim that was paused after creating the ledger gate file but before writing its process ID into it left an empty gate, and after 2 seconds other claims treated that as a crashed gate, removed it, and entered too. The gate file now appears with its owner already written (hard link of a finished temp file), a claim only deletes a gate carrying its own token, and stale-gate recovery puts back a live gate it moved by mistake. On a filesystem without hard links the old create-then-write path is still used.
+
 ## v1.1.1 (2026-11-29)
 - Fixed: the claim lock now treats a folder the same way however you name it on macOS and Windows. On macOS the temp folder `/var/...` is really `/private/var/...`, and on Windows a short name like `RUNNER~1` is the same folder as its long name; an absolute path could get a different lock than the relative path, so two claims on one folder could both succeed. Folder paths are now resolved the same way as the org root (and compared case-insensitively on Windows).
 - Fixed: on Windows, parallel claims could fail when the ledger gate file was briefly held open or being deleted by another claim (Windows reports this as "permission denied"). The gate now waits and retries instead of crashing.

@@ -230,56 +230,92 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _gate_is_stale(gate: Path) -> bool:
+def _gate_is_stale(gate: Path) -> dict | None:
+    """The gate's contents if it is stale, else None."""
     try:
         age = time.time() - gate.stat().st_mtime
     except OSError:  # gone, or (Windows) being deleted right now
-        return False
+        return None
     info = read_json_file(gate) or {}
     if age > GATE_STALE_SECONDS:
-        return True
+        return info
     pid = info.get("pid")
     if isinstance(pid, int) and info.get("host") == socket.gethostname():
-        return not _pid_alive(pid)
-    # Empty/unreadable gate (crashed between create and write).
-    return "pid" not in info and age > GATE_EMPTY_GRACE_SECONDS
+        return None if _pid_alive(pid) else info
+    # Empty/unreadable gate: only the no-hard-link fallback can leave one (crashed between create and write).
+    return info if "pid" not in info and age > GATE_EMPTY_GRACE_SECONDS else None
 
 
 class LedgerGate:
-    """Exclusive gate for every read-modify-write of the ledger."""
+    """Exclusive gate for every read-modify-write of the ledger.
+
+    The gate file appears with its owner already written (hard link of a finished temp file), so a
+    live holder's gate is never empty, and each holder deletes only a gate carrying its own token."""
 
     def __init__(self, ledger: Path, wait: float = GATE_WAIT_SECONDS):
         self.gate = Path(str(ledger) + ".gate")
         self.wait = wait
-        self.fd: int | None = None
+        self.token = f"{os.getpid()}.{time.time_ns()}"
+
+    def _place(self, src: Path) -> None:
+        """Create the gate with src's contents. Never replaces an existing gate."""
+        try:
+            os.link(src, self.gate)
+            return
+        except _BUSY:
+            raise
+        except OSError:  # filesystem without hard links
+            pass
+        body = src.read_bytes()
+        fd = os.open(str(self.gate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, body)
+        finally:
+            os.close(fd)
+
+    def _recover(self, stale: dict) -> None:
+        if (read_json_file(self.gate) or {}).get("token") != stale.get("token"):
+            return  # replaced since we looked (a waiter can be paused between reading the gate and deciding)
+        stale_name = self.gate.with_name(self.gate.name + f".stale.{os.getpid()}.{time.time_ns()}")
+        try:
+            os.rename(self.gate, stale_name)  # atomic: one recoverer wins
+        except (FileNotFoundError, PermissionError):
+            return
+        if (read_json_file(stale_name) or {}).get("token") != stale.get("token"):
+            try:  # a new holder's gate replaced the stale one after we looked: put it back
+                self._place(stale_name)
+            except OSError:
+                pass
+        else:
+            warn(f"recovered stale ledger gate {self.gate.name}")
+        _unlink_retry(stale_name)
 
     def __enter__(self) -> "LedgerGate":
         self.gate.parent.mkdir(parents=True, exist_ok=True)
+        body = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": iso(now_local()),
+                           "token": self.token}).encode("utf-8")
+        tmp = self.gate.with_name(self.gate.name + f".new.{self.token}")
+        tmp.write_bytes(body)
         deadline = time.time() + self.wait
-        while True:
-            try:
-                self.fd = os.open(str(self.gate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                os.write(self.fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
-                                              "at": iso(now_local())}).encode("utf-8"))
-                return self
-            except _BUSY:
-                if _gate_is_stale(self.gate):
-                    stale_name = self.gate.with_name(self.gate.name + f".stale.{os.getpid()}.{time.time_ns()}")
-                    try:
-                        os.rename(self.gate, stale_name)  # atomic: one recoverer wins
-                        warn(f"recovered stale ledger gate {self.gate.name}")
-                        _unlink_retry(stale_name)
-                    except (FileNotFoundError, PermissionError):
-                        pass
-                    continue
-                if time.time() > deadline:
-                    raise TimeoutError(f"Timed out waiting for ledger gate {self.gate}")
-                time.sleep(0.02)
+        try:
+            while True:
+                try:
+                    self._place(tmp)
+                    return self
+                except _BUSY:
+                    stale = _gate_is_stale(self.gate)
+                    if stale is not None:
+                        self._recover(stale)
+                        continue
+                    if time.time() > deadline:
+                        raise TimeoutError(f"Timed out waiting for ledger gate {self.gate}")
+                    time.sleep(0.02)
+        finally:
+            _unlink_retry(tmp)
 
     def __exit__(self, *exc) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-        _unlink_retry(self.gate)
+        if (read_json_file(self.gate) or {}).get("token") == self.token:
+            _unlink_retry(self.gate)
 
 
 def load_latest_claims(ledger: Path) -> dict[str, dict]:
