@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
-STRUCTURAL = {"test_docs.py", "test_consistency.py"}
+STRUCTURAL = {"test_docs.py", "test_consistency.py", "test_public_skill_vocab.py"}
 NEEDLE_ARG = {"assertIn": 0, "assertNotIn": 0, "assertRegex": 1, "assertNotRegex": 1, "assertEqual": 1}
 READS = re.compile(r"\.(read_text|read_bytes)\(|\bopen\(")
 
