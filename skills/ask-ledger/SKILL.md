@@ -6,7 +6,7 @@ description: Use before asking the owner anything, when an ask changes or is wit
 Requires: a shared org folder and direct (1:1) chats between the owner and each agent. Approval tiers: [`../../SPEC.md`](../../SPEC.md).
 1. Check `<ORG_ROOT>/desk/HALT`. If present, stop.
 2. Read `<ORG_ROOT>/desk/asks.jsonl` (newest line per id wins). Look for an open row on the same topic.
-3. Owner = the agent whose lane it is (for example: scheduling questions go to the calendar agent, purchases to the shopping agent). Unclear lane: the coordinator (chief-of-staff) agent names the owner.
+3. Owner = the agent whose lane it is (for example: scheduling questions go to the calendar agent, purchases to the shopping agent). Unclear lane: the coordinator (chief of staff) agent names the owner.
 4. If an open row exists and you own it: update that row (append a new line, same id). Never open a second.
 5. If you don't own it: send your input to the owner; say nothing to the owner.
 6. Only the owner asks, in its own 1:1: one question, with its default. If the ask replaces an older one, open with "This replaces: <old question>" and append a `dead` line for the old id in the same step.
