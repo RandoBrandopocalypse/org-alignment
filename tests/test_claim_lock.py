@@ -267,23 +267,32 @@ class ClaimLockTests(unittest.TestCase):
         self.assertTrue(gate.exists(), "releasing must not delete another holder's gate")
 
     def test_F09_gate_recovery_keeps_a_gate_that_replaced_the_stale_one(self):
-        gate = Path(str(self.ledger) + ".gate")
-        gate.write_text(json.dumps({"pid": 1, "host": "elsewhere", "token": "dead"}))
-        old = time.time() - (cl.GATE_STALE_SECONDS + 5)
-        os.utime(gate, (old, old))
-        orig = cl._gate_is_stale
+        def no_hard_links(*a, **k):
+            raise OSError(95, "hard links not supported")
 
-        def replaced_after_check(g):
-            r = orig(g)
-            if r:
-                g.unlink()
-                g.write_text(json.dumps({"pid": os.getpid(), "host": cl.socket.gethostname(), "token": "live"}))
-            return r
+        for hard_links in (True, False):
+            with self.subTest(hard_links=hard_links), \
+                    mock.patch.object(cl.os, "link", os.link if hard_links else no_hard_links):
+                gate = Path(str(self.ledger) + ".gate")
+                gate.write_text(json.dumps({"pid": 1, "host": "elsewhere", "token": "dead"}))
+                old = time.time() - (cl.GATE_STALE_SECONDS + 5)
+                os.utime(gate, (old, old))
+                orig = cl._gate_is_stale
 
-        with mock.patch.object(cl, "_gate_is_stale", replaced_after_check), self.assertRaises(TimeoutError):
-            with cl.LedgerGate(self.ledger, wait=0.3):
-                pass
-        self.assertEqual(json.loads(gate.read_text())["token"], "live")
+                def replaced_after_check(g):
+                    r = orig(g)
+                    if r:
+                        g.unlink()
+                        g.write_text(json.dumps({"pid": os.getpid(), "host": cl.socket.gethostname(),
+                                                 "token": "live"}))
+                    return r
+
+                with mock.patch.object(cl, "_gate_is_stale", replaced_after_check), \
+                        self.assertRaises(TimeoutError):
+                    with cl.LedgerGate(self.ledger, wait=0.3):
+                        pass
+                self.assertEqual(json.loads(gate.read_text())["token"], "live")
+                gate.unlink()
 
     # T8 residual (2026-11-28): a claim hard-killed (SIGKILL, so no `finally`) after its lock was
     # created but before its ledger row was written leaves a lock with no open row. Before the fix

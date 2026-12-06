@@ -280,8 +280,14 @@ class LedgerGate:
         if (read_json_file(stale_name) or {}).get("token") != stale.get("token"):
             try:  # a new holder's gate replaced the stale one after we looked: put it back
                 os.link(stale_name, self.gate)
-            except OSError:
+            except FileExistsError:
                 pass
+            except OSError:
+                try:
+                    os.rename(stale_name, self.gate)
+                    return
+                except OSError:
+                    pass
         else:
             warn(f"recovered stale ledger gate {self.gate.name}")
         _unlink_retry(stale_name)
