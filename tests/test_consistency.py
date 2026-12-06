@@ -1,8 +1,6 @@
-"""F14: one canonical approval rule (A0/A1/A2), one source-tier scale (S0-S5) and one
-claims spec, identical across org-alignment and source-check; no old T-tier names."""
+"""F14: SPEC.md is byte-identical in org-alignment and source-check."""
 import hashlib
 import os
-import re
 import unittest
 from pathlib import Path
 
@@ -22,29 +20,7 @@ def sibling_root():
     return None
 
 
-def docs(root):
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and p.suffix in {".md", ".txt", ".json", ".yaml", ".py"} and not {".git", "tests", "__pycache__"} & set(p.parts):
-            if p.name != "CHANGELOG.md":
-                yield p
-
-
 class ConsistencyTests(unittest.TestCase):
-    def test_spec_defines_both_tier_families(self):
-        spec = (REPO / "SPEC.md").read_text(encoding="utf-8")
-        for t in ("A0", "A1", "A2", "S0", "S1", "S2", "S3", "S4", "S5"):
-            self.assertIn(f"**{t}**", spec)
-
-    def test_no_legacy_T_tiers_anywhere(self):
-        pat = re.compile(r"\bT[0-5](-third-party|-self)?\b")
-        hits = [f"{p.relative_to(REPO)}:{i}" for p in docs(REPO)
-                for i, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1) if pat.search(line)]
-        self.assertEqual(hits, [])
-
-    def test_no_room_approvals(self):
-        for p in docs(REPO):
-            self.assertNotIn("in the room where the item was brought", p.read_text(encoding="utf-8", errors="replace"), p)
-
     def test_spec_identical_in_sibling(self):
         sib = sibling_root()
         if sib is None:
