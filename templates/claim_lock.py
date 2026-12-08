@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency claim lock for shared folders (Python 3.10+ standard library only).
+"""Zero-dependency claim lock for shared folders (Python 3.12+ standard library only).
 
 Usage (claim.sh wraps this; on Windows call it with `python claim_lock.py ...`):
   python3 claim_lock.py --ledger LEDGER --halt-file HALT [globals] COMMAND ...
