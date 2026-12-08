@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Raised the minimum Python to 3.12, matching virgil-gate (Python 3.10 reached end of life Oct 1, 2026). `tests/test_python_floor.py` fails if the README, skills, code docstrings or CI matrix name a different minimum than `PYTHON_FLOOR` in that test.
 - Fixed: parallel claims could rarely get the same claim ID (seen on loaded macOS CI runners). A claim that was paused after creating the ledger gate file but before writing its process ID into it left an empty gate, and after 2 seconds other claims treated that as a crashed gate, removed it, and entered too. The gate file now appears with its owner already written (hard link of a finished temp file), a claim only deletes a gate carrying its own token, and stale-gate recovery puts back a live gate it moved by mistake. On a filesystem without hard links the old create-then-write path is still used.
 
 ## v1.1.1 (2026-11-29)
