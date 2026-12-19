@@ -55,4 +55,4 @@ The skills were written on one agent platform. Map these to your own:
 | approval card | Any UI where the owner approves one exact action |
 | `MANIFEST.md`, `claims.jsonl`, `asks.jsonl`, `ACTIONS.md`, `ACTIVE-ROSTER.json`, `CHANGELOG.md` | Files these routines and the claim lock create in your org folder (`<ORG_ROOT>`) |
 
-License: MIT (see LICENSE). Changes: [CHANGELOG.md](CHANGELOG.md). Security reports: [SECURITY.md](SECURITY.md).
+License: MIT (see LICENSE). Changes: [CHANGELOG.md](CHANGELOG.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
